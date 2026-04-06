@@ -19,7 +19,9 @@ async function getIssues(){
 
  const url=`https://api.github.com/repos/${owner}/${repo}/issues?state=all`
 
- const res=await axios.get(url,{headers})
+ const res=await axios.get(url,{
+        headers:{Authorization:`Bearer ${token}`}
+    })
 
  return res.data
 }
