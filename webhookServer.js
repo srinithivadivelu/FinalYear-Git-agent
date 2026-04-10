@@ -122,6 +122,406 @@ async function getPRDetails(prNumber, retries = 2) {
 // Delay helper for rate limiting
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+// ==================== AUTO-REVIEWER ASSIGNMENT FUNCTIONS ====================
+
+/**
+ * Fetch files changed in a PR
+ * @param {number} prNumber - The PR number
+ * @returns {Promise<Array>} - Array of changed files
+ */
+async function getPRFiles(prNumber) {
+  const url = `https://api.github.com/repos/${OWNER}/${REPO}/pulls/${prNumber}/files`
+
+  try {
+    const res = await axios.get(url, {
+      headers: {
+        Authorization: `Bearer ${GITHUB_TOKEN}`,
+        Accept: "application/vnd.github.v3+json",
+        "User-Agent": "GitHub-Auto-Reviewer-Bot"
+      },
+      timeout: 10000
+    })
+    console.log(`[AUTO-REVIEWER] Fetched ${res.data.length} files for PR #${prNumber}`)
+    return res.data
+  } catch (error) {
+    console.error(`[AUTO-REVIEWER] Error fetching files for PR #${prNumber}:`, error.message)
+    return []
+  }
+}
+
+/**
+ * Get commit history for a file to find who knows it best
+ * Uses the commits API to get recent authors of the file
+ * @param {string} filePath - Path to the file
+ * @returns {Promise<Array>} - Array of contributors with their commit counts
+ */
+async function getFileContributors(filePath) {
+  const url = `https://api.github.com/repos/${OWNER}/${REPO}/commits`
+
+  try {
+    const res = await axios.get(url, {
+      headers: {
+        Authorization: `Bearer ${GITHUB_TOKEN}`,
+        Accept: "application/vnd.github.v3+json",
+        "User-Agent": "GitHub-Auto-Reviewer-Bot"
+      },
+      params: {
+        path: filePath,
+        per_page: 30
+      },
+      timeout: 10000
+    })
+
+    // Count commits per author
+    const authorCounts = {}
+    res.data.forEach(commit => {
+      const author = commit.author?.login || commit.commit?.author?.name
+      if (author) {
+        authorCounts[author] = (authorCounts[author] || 0) + 1
+      }
+    })
+
+    // Convert to sorted array
+    const sorted = Object.entries(authorCounts)
+      .map(([author, count]) => ({ author, count }))
+      .sort((a, b) => b.count - a.count)
+
+    return sorted
+  } catch (error) {
+    console.error(`[AUTO-REVIEWER] Error getting file contributors for ${filePath}:`, error.message)
+    return []
+  }
+}
+
+/**
+ * Find code experts based on files changed in PR
+ * Analyzes commit history of changed files to find best reviewers
+ * @param {Array} files - Array of changed files from getPRFiles
+ * @param {string} prAuthor - The PR author (to exclude from recommendations)
+ * @returns {Promise<Map>} - Map of reviewer -> expertise score
+ */
+async function getCodeExperts(files, prAuthor) {
+  const expertScores = new Map()
+  const fileExpertise = []
+
+  console.log(`[AUTO-REVIEWER] Analyzing ${files.length} files for code experts...`)
+
+  // Get contributors for each changed file
+  for (const file of files.slice(0, 10)) { // Limit to first 10 files for performance
+    const contributors = await getFileContributors(file.filename)
+
+    if (contributors.length > 0) {
+      fileExpertise.push({
+        filename: file.filename,
+        status: file.status,
+        experts: contributors.slice(0, 5) // Top 5 contributors per file
+      })
+
+      // Weight by: commit count and file change significance
+      const fileWeight = file.status === 'added' ? 1.5 :
+                        file.status === 'modified' ? 1.0 : 0.8
+
+      contributors.forEach(({ author, count }) => {
+        if (author !== prAuthor) {
+          const currentScore = expertScores.get(author) || 0
+          expertScores.set(author, currentScore + (count * fileWeight))
+        }
+      })
+    }
+
+    // Small delay to avoid rate limits
+    await delay(100)
+  }
+
+  // Sort by score
+  const sortedExperts = new Map(
+    [...expertScores.entries()]
+      .sort((a, b) => b[1] - a[1])
+  )
+
+  console.log(`[AUTO-REVIEWER] Found ${sortedExperts.size} potential reviewers`)
+  return { experts: sortedExperts, fileExpertise }
+}
+
+/**
+ * Get current reviewer workload (number of open PRs assigned for review)
+ * @param {Array} candidates - Array of candidate reviewer usernames
+ * @returns {Promise<Map>} - Map of reviewer -> workload
+ */
+async function getReviewerWorkload(candidates) {
+  const url = `https://api.github.com/repos/${OWNER}/${REPO}/pulls?state=open&per_page=100`
+  const workload = new Map()
+
+  // Initialize with 0
+  candidates.forEach(candidate => workload.set(candidate, 0))
+
+  try {
+    const res = await axios.get(url, {
+      headers: {
+        Authorization: `Bearer ${GITHUB_TOKEN}`,
+        Accept: "application/vnd.github.v3+json",
+        "User-Agent": "GitHub-Auto-Reviewer-Bot"
+      },
+      timeout: 10000
+    })
+
+    // Count how many open PRs each candidate is assigned to review
+    res.data.forEach(pr => {
+      const requestedReviewers = pr.requested_reviewers || []
+      requestedReviewers.forEach(reviewer => {
+        if (candidates.includes(reviewer.login)) {
+          const current = workload.get(reviewer.login) || 0
+          workload.set(reviewer.login, current + 1)
+        }
+      })
+    })
+
+    console.log(`[AUTO-REVIEWER] Workload check complete for ${candidates.length} candidates`)
+    return workload
+  } catch (error) {
+    console.error('[AUTO-REVIEWER] Error getting reviewer workload:', error.message)
+    return workload
+  }
+}
+
+/**
+ * Get recent contributors to the repository as fallback reviewers
+ * @param {string} excludeAuthor - Author to exclude
+ * @param {number} limit - Max number to return
+ * @returns {Promise<Array>} - Array of contributor objects
+ */
+async function getRecentContributors(excludeAuthor, limit = 10) {
+  const url = `https://api.github.com/repos/${OWNER}/${REPO}/contributors`
+
+  try {
+    const res = await axios.get(url, {
+      headers: {
+        Authorization: `Bearer ${GITHUB_TOKEN}`,
+        Accept: "application/vnd.github.v3+json"
+      },
+      params: { per_page: limit * 2 }, // Get more to account for exclusion
+      timeout: 10000
+    })
+
+    return res.data
+      .filter(c => c.login !== excludeAuthor && c.type === 'User')
+      .slice(0, limit)
+  } catch (error) {
+    console.error('[AUTO-REVIEWER] Error getting recent contributors:', error.message)
+    return []
+  }
+}
+
+/**
+ * Calculate composite score for each reviewer
+ * Balances expertise vs workload for fair assignment
+ * @param {Map} experts - Map of expert -> expertise score
+ * @param {Map} workload - Map of reviewer -> number of pending reviews
+ * @returns {Array} - Sorted array of {reviewer, score, expertise, workload, reasoning}
+ */
+function calculateReviewerScores(experts, workload) {
+  const scored = []
+
+  experts.forEach((expertiseScore, reviewer) => {
+    const pendingReviews = workload.get(reviewer) || 0
+
+    // Composite formula: expertise is primary, workload reduces score
+    // If someone has high workload (>3), significantly reduce their score
+    const workloadPenalty = pendingReviews > 3 ? 0.3 :
+                           pendingReviews > 1 ? 0.7 : 1.0
+
+    const compositeScore = expertiseScore * workloadPenalty
+
+    let reasoning = `Expertise: ${Math.round(expertiseScore)} pts`
+    if (pendingReviews > 0) {
+      reasoning += ` | ${pendingReviews} pending reviews (adjusted)`
+    }
+
+    scored.push({
+      reviewer,
+      score: compositeScore,
+      expertise: expertiseScore,
+      workload: pendingReviews,
+      reasoning
+    })
+  })
+
+  // Sort by composite score descending
+  return scored.sort((a, b) => b.score - a.score)
+}
+
+/**
+ * Auto-assign a reviewer to a PR
+ * Smart selection based on code expertise and workload balancing
+ * @param {number} prNumber - The PR number
+ * @param {string} prAuthor - The PR author username
+ * @param {string} prTitle - The PR title (for context)
+ * @returns {Promise<Object>} - Assignment result
+ */
+async function autoAssignReviewer(prNumber, prAuthor, prTitle) {
+  console.log(`\n[AUTO-REVIEWER] ========== Starting Auto-Assignment for PR #${prNumber} ==========`)
+  console.log(`[AUTO-REVIEWER] Title: "${prTitle}"`)
+  console.log(`[AUTO-REVIEWER] Author: @${prAuthor}`)
+
+  try {
+    // Step 1: Get changed files
+    const files = await getPRFiles(prNumber)
+    if (files.length === 0) {
+      return { success: false, reason: 'No files found in PR' }
+    }
+
+    console.log(`[AUTO-REVIEWER] Changed files:`)
+    files.forEach(f => console.log(`  - ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})`))
+
+    // Step 2: Find code experts based on commit history
+    const { experts, fileExpertise } = await getCodeExperts(files, prAuthor)
+
+    if (experts.size === 0) {
+      // Fallback: use recent contributors
+      console.log('[AUTO-REVIEWER] No file-specific experts found, falling back to recent contributors')
+      const contributors = await getRecentContributors(prAuthor, 5)
+
+      if (contributors.length === 0) {
+        return { success: false, reason: 'No suitable reviewers found' }
+      }
+
+      // Pick the most active recent contributor with lowest workload
+      const workload = await getReviewerWorkload(contributors.map(c => c.login))
+      const sorted = contributors
+        .map(c => ({ reviewer: c.login, workload: workload.get(c.login) || 0 }))
+        .sort((a, b) => a.workload - b.workload)
+
+      const selected = sorted[0]
+      console.log(`[AUTO-REVIEWER] Selected reviewer from recent contributors: @${selected.reviewer}`)
+
+      // Assign reviewer via GitHub API
+      await assignReviewerToPR(prNumber, selected.reviewer)
+
+      return {
+        success: true,
+        reviewer: selected.reviewer,
+        reason: 'Selected from recent contributors (fallback)',
+        fileExpertise: []
+      }
+    }
+
+    // Step 3: Get workload for all expert candidates
+    const candidates = Array.from(experts.keys())
+    const workload = await getReviewerWorkload(candidates)
+
+    // Step 4: Calculate composite scores
+    const scoredReviewers = calculateReviewerScores(experts, workload)
+
+    console.log('\n[AUTO-REVIEWER] ----- Reviewer Scoring -----')
+    scoredReviewers.slice(0, 5).forEach((r, i) => {
+      console.log(`  ${i + 1}. @${r.reviewer}: Score ${Math.round(r.score)} (${r.reasoning})`)
+    })
+
+    // Step 5: Select top reviewer
+    const selected = scoredReviewers[0]
+    console.log(`\n[AUTO-REVIEWER] ======> ASSIGNED: @${selected.reviewer}`)
+    console.log(`[AUTO-REVIEWER] Reasoning: ${selected.reasoning}`)
+
+    // Step 6: Assign via GitHub API
+    await assignReviewerToPR(prNumber, selected.reviewer)
+
+    return {
+      success: true,
+      reviewer: selected.reviewer,
+      score: Math.round(selected.score),
+      expertise: Math.round(selected.expertise),
+      workload: selected.workload,
+      reasoning: selected.reasoning,
+      fileExpertise
+    }
+
+  } catch (error) {
+    console.error('[AUTO-REVIEWER] Error in auto-assignment:', error.message)
+    return { success: false, reason: error.message }
+  }
+}
+
+/**
+ * Assign a reviewer to a PR via GitHub API
+ * @param {number} prNumber - The PR number
+ * @param {string} reviewer - Username to assign
+ */
+async function assignReviewerToPR(prNumber, reviewer) {
+  const url = `https://api.github.com/repos/${OWNER}/${REPO}/pulls/${prNumber}/requested_reviewers`
+
+  try {
+    await axios.post(url,
+      { reviewers: [reviewer] },
+      {
+        headers: {
+          Authorization: `Bearer ${GITHUB_TOKEN}`,
+          Accept: "application/vnd.github.v3+json",
+          "User-Agent": "GitHub-Auto-Reviewer-Bot"
+        }
+      }
+    )
+    console.log(`[AUTO-REVIEWER] Successfully assigned @${reviewer} to PR #${prNumber}`)
+  } catch (error) {
+    console.error(`[AUTO-REVIEWER] Failed to assign reviewer:`, error.response?.data || error.message)
+    throw error
+  }
+}
+
+/**
+ * Send notification to Teams about auto-assigned reviewer
+ * @param {Object} pr - PR object
+ * @param {Object} assignment - Assignment result from autoAssignReviewer
+ */
+async function notifyAutoAssignedReviewer(pr, assignment) {
+  if (!assignment.success) {
+    const message = `
+⚠️ AUTO-REVIEWER ASSIGNMENT FAILED
+
+PR #${pr.number}: "${pr.title}"
+Author: @${pr.user.login}
+Reason: ${assignment.reason}
+
+Manual review assignment may be needed.
+`
+    await sendToTeams("Auto-Reviewer Assignment Failed", message)
+    return
+  }
+
+  const filesChanged = pr.changed_files || 'multiple'
+  const additions = pr.additions || 0
+  const deletions = pr.deletions || 0
+
+  const expertiseDetail = assignment.fileExpertise && assignment.fileExpertise.length > 0
+    ? assignment.fileExpertise.map(fe =>
+        `• ${fe.filename}: ${fe.experts.slice(0, 3).map(e => `@${e.author}(${e.count})`).join(', ')}`
+      ).join('\n')
+    : 'Based on recent contribution activity'
+
+  const message = `
+🤖 AUTO-REVIEWER ASSIGNED
+
+PR #${pr.number}: "${pr.title}"
+Author: @${pr.user.login}
+
+👤 ASSIGNED REVIEWER: @${assignment.reviewer}
+
+📊 SELECTION CRITERIA:
+${assignment.reasoning}
+
+📁 FILES CHANGED: ${filesChanged} files (+${additions}, -${deletions})
+
+🔍 FILE EXPERTISE ANALYSIS:
+${expertiseDetail}
+
+💡 Why this reviewer?
+This person has significant experience with the code being modified, making them ideal to provide valuable feedback while maintaining code quality standards.
+
+Review now: ${pr.html_url}
+`
+
+  await sendToTeams("PR Reviewer Auto-Assigned", message)
+}
+
 // AI-Powered PR Summary Generator
 async function generatePRSummary(pr) {
   try {
@@ -373,18 +773,70 @@ Review now: ${pr.html_url}
       console.log(`Sending review request to ${reviewer.login}...`)
       await sendToTeams("PR Review Requested", message)
     }
-    // Handle regular PR events (opened, closed, merged)
+    // Handle regular PR events (opened, closed, reopened)
     else if (["opened", "closed", "reopened"].includes(action)) {
-      const message = `
-PR Update
+      // PR OPENED: Trigger auto-reviewer assignment
+      if (action === "opened") {
+        console.log(`[WEBHOOK] PR #${pr.number} opened - triggering auto-reviewer assignment...`)
+
+        // Auto-assign reviewer asynchronously (don't block the response)
+        autoAssignReviewer(pr.number, pr.user.login, pr.title)
+          .then(async (assignment) => {
+            console.log(`[WEBHOOK] Auto-assignment result:`, assignment)
+            await notifyAutoAssignedReviewer(pr, assignment)
+          })
+          .catch(err => {
+            console.error('[WEBHOOK] Auto-assignment failed:', err.message)
+          })
+
+        // Send initial notification that PR was opened
+        const filesChanged = pr.changed_files || 'multiple'
+        const message = `
+🆕 NEW PULL REQUEST OPENED
 
 Title: ${pr.title}
-Author: ${pr.user.login}
-Action: ${action}
-Link: ${pr.html_url}
+Author: @${pr.user.login}
+Files: ${filesChanged} files
+Branch: ${pr.head.ref} → ${pr.base.ref}
+
+🔗 ${pr.html_url}
+
+⏳ Auto-assigning reviewer based on code expertise...
 `
-      console.log("Sending PR update to Teams...")
-      await sendToTeams("GitHub PR Activity", message)
+        console.log("Sending PR opened notification to Teams...")
+        await sendToTeams("New PR Opened - Reviewer Being Assigned", message)
+      }
+      // PR CLOSED/MERGED
+      else if (action === "closed") {
+        const isMerged = pr.merged
+        const emoji = isMerged ? "🎉" : "❌"
+        const status = isMerged ? "MERGED" : "CLOSED"
+
+        const message = `
+${emoji} PULL REQUEST ${status}
+
+PR #${pr.number}: "${pr.title}"
+Author: @${pr.user.login}
+${isMerged ? `Merged by: @${pr.merged_by?.login || 'unknown'}` : 'Closed without merge'}
+
+🔗 ${pr.html_url}
+`
+        console.log(`Sending PR ${status} notification to Teams...`)
+        await sendToTeams(`PR ${status}`, message)
+      }
+      // PR REOPENED
+      else {
+        const message = `
+🔄 PULL REQUEST REOPENED
+
+PR #${pr.number}: "${pr.title}"
+Author: @${pr.user.login}
+
+🔗 ${pr.html_url}
+`
+        console.log("Sending PR reopened notification to Teams...")
+        await sendToTeams("PR Reopened", message)
+      }
     }
   }
 
@@ -1132,6 +1584,131 @@ app.post('/send-report', async (req, res) => {
 })
 
 console.log("[DASHBOARD] Web dashboard available at http://localhost:3000/dashboard")
+
+// TEST ENDPOINT: Test auto-reviewer assignment
+// Usage: GET /test-auto-reviewer?pr=42
+app.get("/test-auto-reviewer", async (req, res) => {
+  try {
+    const prNumber = req.query.pr || req.query.prNumber
+
+    if (!prNumber) {
+      return res.status(400).json({
+        error: "Missing PR number",
+        usage: "/test-auto-reviewer?pr=42",
+        message: "Provide a PR number to test auto-reviewer assignment"
+      })
+    }
+
+    console.log(`[TEST] Manual auto-reviewer test for PR #${prNumber}`)
+
+    // Fetch PR details first
+    const prDetails = await getPRDetails(parseInt(prNumber))
+    if (!prDetails) {
+      return res.status(404).json({
+        error: "PR not found",
+        pr: prNumber,
+        message: `Could not find PR #${prNumber} in ${OWNER}/${REPO}`
+      })
+    }
+
+    console.log(`[TEST] Found PR: "${prDetails.title}" by @${prDetails.user.login}`)
+
+    // Run auto-reviewer assignment
+    const assignment = await autoAssignReviewer(
+      parseInt(prNumber),
+      prDetails.user.login,
+      prDetails.title
+    )
+
+    // Build detailed response
+    const response = {
+      success: assignment.success,
+      pr: {
+        number: parseInt(prNumber),
+        title: prDetails.title,
+        author: prDetails.user.login,
+        html_url: prDetails.html_url,
+        changed_files: prDetails.changed_files,
+        additions: prDetails.additions,
+        deletions: prDetails.deletions
+      },
+      assignment: assignment.success ? {
+        reviewer: assignment.reviewer,
+        expertise_score: assignment.expertise,
+        pending_workload: assignment.workload,
+        composite_score: assignment.score,
+        reasoning: assignment.reasoning,
+        file_expertise: assignment.fileExpertise?.map(fe => ({
+          file: fe.filename,
+          status: fe.status,
+          top_contributors: fe.experts.slice(0, 3).map(e => ({
+            user: e.author,
+            commits: e.count
+          }))
+        }))
+      } : {
+        reason: assignment.reason
+      },
+      timestamp: new Date().toISOString()
+    }
+
+    // Optionally send Teams notification
+    if (req.query.notify === "true" && assignment.success) {
+      await notifyAutoAssignedReviewer(prDetails, assignment)
+      response.notification_sent = true
+    }
+
+    res.json(response)
+
+  } catch (error) {
+    console.error("[TEST] Error:", error.message)
+    res.status(500).json({
+      error: error.message,
+      stack: error.stack
+    })
+  }
+})
+
+// TEST ENDPOINT: List recent PRs for testing
+// Usage: GET /list-prs
+app.get("/list-prs", async (req, res) => {
+  try {
+    const limit = parseInt(req.query.limit) || 10
+    const state = req.query.state || "open"
+
+    console.log(`[TEST] Listing ${limit} ${state} PRs`)
+
+    const prs = await getPRs()
+    const filtered = prs
+      .filter(pr => state === "all" || pr.state === state)
+      .slice(0, limit)
+
+    res.json({
+      repository: `${OWNER}/${REPO}`,
+      state,
+      count: filtered.length,
+      prs: filtered.map(pr => ({
+        number: pr.number,
+        title: pr.title,
+        author: pr.user.login,
+        state: pr.state,
+        created_at: pr.created_at,
+        html_url: pr.html_url,
+        changed_files: pr.changed_files,
+        test_url: `/test-auto-reviewer?pr=${pr.number}&notify=true`
+      }))
+    })
+
+  } catch (error) {
+    console.error("[TEST] Error listing PRs:", error.message)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+console.log("[TEST] Auto-reviewer test endpoints:")
+console.log("       GET /list-prs - List recent PRs")
+console.log("       GET /test-auto-reviewer?pr=42 - Test assignment for PR #42")
+console.log("       GET /test-auto-reviewer?pr=42&notify=true - Test + notify Teams")
 
 app.listen(3000, () => {
   console.log("Webhook server running on port 3000")
